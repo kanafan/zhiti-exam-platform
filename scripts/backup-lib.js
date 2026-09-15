@@ -1,4 +1,4 @@
-import { DatabaseSync, backup } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -11,7 +11,10 @@ export async function makeBackup(dataDir, destination) {
   await fs.mkdir(destination, { recursive: false });
   const db = new DatabaseSync(path.join(dataDir, 'zhiti.sqlite'));
   try {
-    await backup(db, path.join(destination, 'zhiti.sqlite'));
+    // VACUUM INTO creates a consistent SQLite snapshot while the WAL database is live.
+    // It is available on the server's Node 22 SQLite binding as well as newer Node versions.
+    const target = path.join(destination, 'zhiti.sqlite').replaceAll("'", "''");
+    db.exec("VACUUM INTO '" + target + "'");
   } finally {
     db.close();
   }

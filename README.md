@@ -62,4 +62,4 @@ npm run test:browser
 
 第一版支持单选与判断；多选、主观题、复杂图片/公式/嵌套表格需后续样本验证。样例标准版本为2001年，不等于考试年份；未编造题目解析，也未审核原答案的知识正确性。
 
-依赖参考：[Node.js SQLite与在线备份](https://nodejs.org/api/sqlite.html)、[word-extractor](https://www.npmjs.com/package/word-extractor?activeTab=dependents)。
+依赖参考：[SQLite VACUUM INTO](https://www.sqlite.org/lang_vacuum.html)、[word-extractor](https://www.npmjs.com/package/word-extractor?activeTab=dependents)。
