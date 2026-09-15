@@ -1,0 +1,15 @@
+node_modules
+dist
+data
+backups
+.env
+.env.*
+.git
+.local-access.txt
+服务器配置
+题库样例
+research
+test-results
+tests
+docs
+*.log

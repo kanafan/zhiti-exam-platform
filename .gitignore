@@ -1,0 +1,11 @@
+node_modules/
+dist/
+data/
+backups/
+.env
+.local-access.txt
+test-results/
+playwright-report/
+*.log
+服务器配置/
+.scratch/
