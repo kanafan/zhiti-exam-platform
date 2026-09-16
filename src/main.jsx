@@ -594,7 +594,7 @@ function App() {
             <p>从一道题开始，离目标更近一点。</p>
           </div>
           <div className="sidebar-footer">
-            <span className="online-dot" /> 专注学习，稳步向前 <span>V1.0</span>
+            <span className="online-dot" /> 专注学习，稳步向前 <span>V1.1.2</span>
           </div>
         </aside>
         {menu && (
