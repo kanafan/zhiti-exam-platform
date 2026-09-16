@@ -10,7 +10,7 @@ services:
       HOST: 0.0.0.0
       PORT: 3000
       DATA_DIR: /app/data
-      APP_ORIGIN: ${APP_ORIGIN:-http://localhost:3000}
+      APP_ORIGIN: ${APP_ORIGIN:-http://47.106.206.2:7000}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       TRUST_PROXY: "true"
       REGISTRATION_OPEN: ${REGISTRATION_OPEN:-true}

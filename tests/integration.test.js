@@ -25,7 +25,7 @@ async function request(client, route, method = 'GET', body, status = 200) {
     status,
     `${method} ${route}: ${JSON.stringify(data).slice(0, 600)}`,
   );
-  if (data.csrf && client) {
+  if (data?.csrf && client) {
     client.csrf = data.csrf;
     client.cookie = response.headers.get('set-cookie').split(';')[0];
     client.user = data.user;
@@ -63,7 +63,7 @@ async function createExam(client, id = bankId) {
     client,
     '/attempts',
     'POST',
-    { bankIds: [id], original: true, mode: 'exam' },
+    { bankIds: [id], original: true, mode: 'exam', order: 'original' },
     201,
   );
   return request(client, `/attempts/${result.id}`);
@@ -256,12 +256,12 @@ test('同科目组合去重、跨等级明确确认、答案冲突禁止组合',
     owner,
     '/attempts',
     'POST',
-    { bankIds: [bankId, second], count: 400, deduplicate: false, pointsRule: 'uniform', points: 1 },
+    { bankIds: [bankId, second], count: 400, deduplicate: false },
     201,
   );
   const combined = await request(owner, `/attempts/${combo.id}`);
   assert.equal(combined.questions.length, 400);
-  assert.equal(combined.total, 400);
+  assert.equal(combined.total, 200);
   const category = await request(
     other,
     '/categories',
@@ -333,4 +333,167 @@ test('SQLite在线备份、源文件哈希、恢复及完整性验证', async ()
   await assert.rejects(restoreBackup(backupDir, restoreDir), /EEXIST/);
   await fs.appendFile(path.join(backupDir, 'zhiti.sqlite'), 'corruption');
   await assert.rejects(restoreBackup(backupDir, path.join(root, 'invalid')), /校验失败/);
+});
+
+test('默认乱序、题型分组乱序、刷新不重排、乱序按题号正确评分，拒绝自定义分值', async () => {
+  for (const order of [undefined, 'grouped']) {
+    const { id } = await request(
+      owner,
+      '/attempts',
+      'POST',
+      { bankIds: [bankId], original: true, mode: 'exam', order },
+      201,
+    );
+    const a = await request(owner, `/attempts/${id}`);
+    assert.equal(a.questions.length, 200);
+    assert.equal(new Set(a.questions.map((q) => q.key)).size, 200);
+    assert.notDeepEqual(
+      a.questions.map((q) => q.number),
+      expected.map((q) => q.number),
+    );
+    if (order === 'grouped') {
+      assert.ok(a.questions.slice(0, 160).every((q) => q.type === 'single_choice'));
+      assert.ok(a.questions.slice(160).every((q) => q.type === 'true_false'));
+      assert.notDeepEqual(
+        a.questions.slice(160).map((q) => q.number),
+        expected.slice(160).map((q) => q.number),
+      );
+    }
+    assert.deepEqual((await request(owner, `/attempts/${id}`)).questions, a.questions);
+    const answers = Object.fromEntries(
+      a.questions.map((q) => [q.key, expected.find((e) => e.number === q.number).answer]),
+    );
+    await request(owner, `/attempts/${id}/answers`, 'PUT', { answers });
+    assert.equal((await request(owner, `/attempts/${id}/submit`, 'POST')).score, 100);
+  }
+  await request(
+    owner,
+    '/attempts',
+    'POST',
+    { bankIds: [bankId], pointsRule: 'uniform', points: 1 },
+    400,
+  );
+  await request(owner, '/attempts', 'POST', { bankIds: [bankId], points: 100 }, 400);
+  await request(owner, '/attempts', 'POST', { bankIds: [bankId], order: 'invalid' }, 400);
+});
+
+test('自由组题配置按账号持久保存，忽略旧分值字段并验证配置', async () => {
+  const settings = {
+    mode: 'exam',
+    type: 'true_false',
+    count: 35,
+    duration: 60,
+    order: 'grouped',
+    deduplicate: false,
+  };
+  assert.equal(await request(owner, '/preferences'), null);
+  await request(owner, '/preferences', 'PUT', { ...settings, points: 10, pointsRule: 'uniform' });
+  assert.deepEqual(await request(owner, '/preferences'), settings);
+  assert.equal(await request(other, '/preferences'), null);
+  await request(owner, '/auth/logout', 'POST');
+  await request(owner, '/auth/login', 'POST', {
+    username: 'owner',
+    password: 'owner-password-123',
+  });
+  assert.deepEqual(await request(owner, '/preferences'), settings);
+  await request(owner, '/preferences', 'PUT', { ...settings, count: -1 }, 400);
+  await request(null, '/preferences', 'GET', null, 401);
+});
+
+test('使用时长按服务端时间累计、后台暂停、断线不补计、账号隔离及管理员记录权限', async () => {
+  const a = await createExam(owner);
+  const beat = (active = true, attemptId = a.id) =>
+    request(owner, '/usage/heartbeat', 'POST', { active, attemptId });
+  const usageBefore = (await request(owner, '/usage')).total_seconds;
+  await beat();
+  context.db
+    .prepare('UPDATE usage SET last_at=? WHERE user_id=?')
+    .run(Date.now() - 15000, owner.user.id);
+  await beat(false);
+  let seconds = (await request(owner, '/usage')).total_seconds - usageBefore;
+  assert.ok(seconds >= 15 && seconds < 16);
+  assert.ok((await request(owner, `/attempts/${a.id}`)).active_seconds >= 15);
+  context.db
+    .prepare('UPDATE usage SET last_at=? WHERE user_id=?')
+    .run(Date.now() - 15000, owner.user.id);
+  await beat(true);
+  const paused = (await request(owner, '/usage')).total_seconds;
+  assert.equal(paused, seconds + usageBefore);
+  context.db
+    .prepare('UPDATE usage SET last_at=? WHERE user_id=?')
+    .run(Date.now() - 90000, owner.user.id);
+  await beat(true);
+  assert.equal((await request(owner, '/usage')).total_seconds, paused);
+  await Promise.all([beat(), beat()]);
+  assert.ok(
+    (await request(owner, '/usage')).total_seconds - paused < 1,
+    '多标签请求不能重复累计时长',
+  );
+  await request(other, '/usage/heartbeat', 'POST', { active: true, attemptId: a.id }, 404);
+  await request(owner, `/admin/users/${owner.user.id}/attempts`, 'GET', null, 403);
+  const result = await request(other, `/admin/users/${owner.user.id}/attempts`);
+  assert.ok(result.items.some((r) => r.id === a.id));
+  const detail = await request(other, `/admin/users/${owner.user.id}/attempts/${a.id}`);
+  assert.equal(detail.questions.length, 200);
+  assert.ok(detail.questions.every((q) => !('answer' in q)));
+  context.db
+    .prepare('UPDATE usage SET last_at=? WHERE user_id=?')
+    .run(Date.now() - 10000, owner.user.id);
+  const submitted = await request(owner, `/attempts/${a.id}/submit`, 'POST');
+  assert.ok(submitted.active_seconds >= 25, '交卷结算最后一个计时间隔');
+  const rows = (await request(other, '/admin')).users;
+  assert.ok(rows.find((u) => u.id === owner.user.id).total_seconds >= 25);
+  assert.equal(
+    (await request(other, `/admin/users/${owner.user.id}/attempts/${a.id}`)).status,
+    'submitted',
+  );
+});
+
+test('题库删除权限、解析中阻止删除、列表移除、原文件不可访问，历史错题收藏保留', async () => {
+  const disposable = await upload(owner, '待删除题库');
+  await publish(owner, disposable);
+  const a = await createExam(owner, disposable);
+  const outsider = {};
+  await request(
+    outsider,
+    '/auth/register',
+    'POST',
+    { username: 'outsider', password: 'outsider-password' },
+    201,
+  );
+  await request(outsider, `/banks/${disposable}`, 'DELETE', null, 404);
+  await request(null, `/banks/${disposable}`, 'DELETE', null, 401);
+  context.db.prepare("UPDATE jobs SET status='running' WHERE bank_id=?").run(disposable);
+  await request(owner, `/banks/${disposable}`, 'DELETE', null, 409);
+  context.db.prepare("UPDATE jobs SET status='completed' WHERE bank_id=?").run(disposable);
+  await request(owner, `/attempts/${a.id}/favorite`, 'POST', {
+    key: a.questions[0].key,
+    value: true,
+  });
+  await request(owner, `/banks/${disposable}`, 'DELETE');
+  await request(owner, `/banks/${disposable}`, 'GET', null, 404);
+  await request(owner, `/banks/${disposable}/files/0`, 'GET', null, 404);
+  await request(owner, '/attempts', 'POST', { bankIds: [disposable] }, 404);
+  assert.ok(!(await request(owner, '/banks?scope=mine')).some((b) => b.id === disposable));
+  assert.ok(!(await request(other, '/admin')).banks.some((b) => b.id === disposable));
+  const submitted = await request(owner, `/attempts/${a.id}/submit`, 'POST');
+  assert.equal(submitted.total, 100);
+  assert.ok(
+    (await request(owner, '/reviews?kind=favorite')).some(
+      (r) => r.question_key === a.questions[0].key,
+    ),
+  );
+  assert.ok(
+    (await request(owner, '/reviews?kind=wrong')).some(
+      (r) => r.question_key === a.questions[0].key,
+    ),
+  );
+  await request(owner, `/banks/${disposable}`, 'DELETE', null, 404);
+  const adminDeleted = await upload(owner, '管理员删除题库');
+  await request(other, `/banks/${adminDeleted}`, 'DELETE');
+  assert.ok(
+    context.db
+      .prepare("SELECT id FROM audit WHERE action='bank.delete' AND target=?")
+      .get(adminDeleted),
+  );
 });

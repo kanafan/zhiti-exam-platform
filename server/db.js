@@ -24,6 +24,16 @@ export function openDatabase(dataDir) {
     CREATE INDEX IF NOT EXISTS jobs_user ON jobs(user_id);
     CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY);
     INSERT OR IGNORE INTO schema_version VALUES(1);`);
+  if (!db.prepare('SELECT version FROM schema_version WHERE version=2').get()) {
+    transaction(db, () => {
+      db.exec(`ALTER TABLE banks ADD COLUMN deleted_at TEXT;
+        ALTER TABLE attempts ADD COLUMN active_seconds REAL;
+        CREATE TABLE preferences(user_id TEXT PRIMARY KEY REFERENCES users(id), settings TEXT NOT NULL);
+        CREATE TABLE usage(user_id TEXT PRIMARY KEY REFERENCES users(id), total_seconds REAL NOT NULL DEFAULT 0, last_at INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 0, attempt_id TEXT, started_at TEXT NOT NULL);
+        INSERT INTO schema_version VALUES(2);`);
+    });
+  }
+  db.prepare('UPDATE usage SET active=0, attempt_id=NULL').run();
   db.prepare('INSERT OR IGNORE INTO categories VALUES(?,?,?,?)').run(
     'cat-pastry',
     '中式面点师',

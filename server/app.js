@@ -121,6 +121,7 @@ export function createApplication({
       .get(bankId);
     if (
       !bank ||
+      bank.deleted_at ||
       (edit
         ? bank.owner_id !== user?.id && user?.role !== 'admin'
         : bank.visibility !== 'public' && bank.owner_id !== user?.id && user?.role !== 'admin')
@@ -160,9 +161,27 @@ export function createApplication({
       'INSERT INTO reviews VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id,question_key) DO UPDATE SET wrong=excluded.wrong,favorite=excluded.favorite,mastered=excluded.mastered,updated_at=excluded.updated_at',
     ).run(userId, q.key, json(q), values.wrong, values.favorite, values.mastered, now());
   };
+  const recordUsage = (userId, active, attemptId) => {
+    const timestamp = Date.now();
+    const previous = db.prepare('SELECT * FROM usage WHERE user_id=?').get(userId);
+    const elapsed = previous ? (timestamp - previous.last_at) / 1000 : 0;
+    const seconds = previous?.active && elapsed > 0 && elapsed <= 45 ? elapsed : 0;
+    if (seconds && previous.attempt_id)
+      db.prepare(
+        "UPDATE attempts SET active_seconds=COALESCE(active_seconds,0)+? WHERE id=? AND user_id=? AND status='active'",
+      ).run(seconds, previous.attempt_id, userId);
+    db.prepare(
+      `INSERT INTO usage(user_id,total_seconds,last_at,active,attempt_id,started_at) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(user_id) DO UPDATE SET total_seconds=usage.total_seconds+excluded.total_seconds,last_at=excluded.last_at,active=excluded.active,attempt_id=excluded.attempt_id`,
+    ).run(userId, seconds, timestamp, active ? 1 : 0, active ? attemptId : null, now());
+  };
   const finish = (a) => {
     if (a.status === 'submitted') return a;
     return transaction(db, () => {
+      const usage = db
+        .prepare('SELECT attempt_id,active FROM usage WHERE user_id=?')
+        .get(a.user_id);
+      if (usage?.attempt_id === a.id) recordUsage(a.user_id, !!usage.active, null);
       const snapshot = read(a.snapshot),
         answers = read(a.answers);
       let cents = 0,
@@ -290,6 +309,7 @@ export function createApplication({
     res.json(session(req, res, user));
   });
   app.post('/api/auth/logout', loginRequired, (req, res) => {
+    transaction(db, () => recordUsage(req.user.id, false, null));
     db.prepare('DELETE FROM logins WHERE token=?').run(req.login.token);
     res.clearCookie('zhiti_session', { path: '/' });
     res.json({ ok: true });
@@ -325,7 +345,7 @@ export function createApplication({
     if (mine && !req.user) fail(401, '请先登录');
     const rows = db
       .prepare(
-        `SELECT b.*,c.occupation,c.level,c.subject,u.username owner_name FROM banks b JOIN categories c ON b.category_id=c.id JOIN users u ON u.id=b.owner_id WHERE ${mine ? 'b.owner_id=?' : available ? "(b.visibility='public' OR b.owner_id=?) AND b.status='ready'" : "b.visibility='public' AND b.status='ready'"} ORDER BY b.updated_at DESC`,
+        `SELECT b.*,c.occupation,c.level,c.subject,u.username owner_name FROM banks b JOIN categories c ON b.category_id=c.id JOIN users u ON u.id=b.owner_id WHERE b.deleted_at IS NULL AND ${mine ? 'b.owner_id=?' : available ? "(b.visibility='public' OR b.owner_id=?) AND b.status='ready'" : "b.visibility='public' AND b.status='ready'"} ORDER BY b.updated_at DESC`,
       )
       .all(...(mine || available ? [req.user.id] : []));
     res.json(rows.map(bankSummary));
@@ -559,6 +579,13 @@ export function createApplication({
     res.json(job);
   });
   app.post('/api/attempts', loginRequired, (req, res) => {
+    if (
+      (req.body.pointsRule && req.body.pointsRule !== 'original') ||
+      req.body.points !== undefined
+    )
+      fail(400, '组题仅支持保留原题分值');
+    const order = req.body.order || (req.body.shuffle === false ? 'original' : 'random');
+    if (!['random', 'grouped', 'original'].includes(order)) fail(400, '题目顺序无效');
     const mode = req.body.mode === 'exam' ? 'exam' : 'practice';
     let questions,
       title,
@@ -623,33 +650,33 @@ export function createApplication({
             return true;
           });
         }
-        if (req.body.shuffle !== false)
+        if (order !== 'original')
           for (let i = questions.length - 1; i > 0; i--) {
             const j = Math.floor(Math.random() * (i + 1));
             [questions[i], questions[j]] = [questions[j], questions[i]];
           }
         const count = numberIn(req.body.count || 20, 1, 2000, '题量');
         questions = questions.slice(0, count);
-        if (req.body.pointsRule === 'uniform') {
-          const points = Number(req.body.points);
-          if (
-            !Number.isFinite(points) ||
-            points <= 0 ||
-            points > 100 ||
-            Math.abs(points * 100 - Math.round(points * 100)) > 1e-7
-          )
-            fail(400, '统一分值须大于0、不超过100且至多两位小数');
-          questions = questions.map((q) => ({ ...q, points }));
-        }
       }
       title =
         banks.length === 1 ? banks[0].title : `${banks[0].occupation} · ${banks.length}库组合练习`;
     }
+    if (req.body.original || req.body.reviewKeys) {
+      if (order !== 'original')
+        for (let i = questions.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [questions[i], questions[j]] = [questions[j], questions[i]];
+        }
+    }
+    if (order === 'grouped')
+      questions.sort(
+        (a, b) => (a.type === 'single_choice' ? 0 : 1) - (b.type === 'single_choice' ? 0 : 1),
+      );
     if (!questions.length || questions.length > 2000)
       fail(400, '当前范围没有可用题目，或超过2000题');
     const attemptId = id();
     db.prepare(
-      'INSERT INTO attempts(id,user_id,title,mode,snapshot,total,started_at,expires_at) VALUES(?,?,?,?,?,?,?,?)',
+      'INSERT INTO attempts(id,user_id,title,mode,snapshot,total,started_at,expires_at,active_seconds) VALUES(?,?,?,?,?,?,?,?,0)',
     ).run(
       attemptId,
       req.user.id,
@@ -680,6 +707,7 @@ export function createApplication({
         answered: Object.keys(read(a.answers)).length,
         started_at: a.started_at,
         submitted_at: a.submitted_at,
+        active_seconds: a.active_seconds,
       })),
     );
   });
@@ -792,22 +820,22 @@ export function createApplication({
       wrong: review.wrong || 0,
       favorites: review.favorites || 0,
       studyDays: days.size,
-      recent: completed
-        .slice(-7)
-        .map((a) => ({
-          date: a.submitted_at,
-          accuracy: Math.round((a.correct / read(a.snapshot).length) * 100),
-        })),
+      recent: completed.slice(-7).map((a) => ({
+        date: a.submitted_at,
+        accuracy: Math.round((a.correct / read(a.snapshot).length) * 100),
+      })),
     });
   });
   app.get('/api/admin', loginRequired, adminRequired, (req, res) =>
     res.json({
       users: db
-        .prepare('SELECT id,username,role,created_at FROM users ORDER BY created_at DESC')
+        .prepare(
+          'SELECT u.id,u.username,u.role,u.created_at,COALESCE(g.total_seconds,0) total_seconds,g.started_at tracking_since,(SELECT COUNT(*) FROM attempts a WHERE a.user_id=u.id) attempt_count FROM users u LEFT JOIN usage g ON g.user_id=u.id ORDER BY u.created_at DESC',
+        )
         .all(),
       banks: db
         .prepare(
-          'SELECT b.*,c.occupation,c.level,c.subject,u.username owner_name FROM banks b JOIN categories c ON c.id=b.category_id JOIN users u ON u.id=b.owner_id ORDER BY b.updated_at DESC',
+          'SELECT b.*,c.occupation,c.level,c.subject,u.username owner_name FROM banks b JOIN categories c ON c.id=b.category_id JOIN users u ON u.id=b.owner_id WHERE b.deleted_at IS NULL ORDER BY b.updated_at DESC',
         )
         .all()
         .map(bankSummary),
@@ -840,21 +868,97 @@ export function createApplication({
     audit(req.user.id, `bank.${req.body.action}`, b.id);
     res.json({ ok: true });
   });
+  app.delete('/api/banks/:id', loginRequired, (req, res) => {
+    const bank = getBank(req.params.id, req.user, true);
+    if (
+      db
+        .prepare("SELECT id FROM jobs WHERE bank_id=? AND status IN ('queued','running')")
+        .get(bank.id)
+    )
+      fail(409, '请等待题库解析结束后再删除');
+    transaction(db, () => {
+      db.prepare(
+        "UPDATE banks SET deleted_at=?, visibility='private', review='none', updated_at=? WHERE id=?",
+      ).run(now(), now(), bank.id);
+      audit(req.user.id, 'bank.delete', bank.id);
+    });
+    res.json({ ok: true });
+  });
+  app.get('/api/preferences', loginRequired, (req, res) => {
+    const row = db.prepare('SELECT settings FROM preferences WHERE user_id=?').get(req.user.id);
+    res.json(row ? read(row.settings) : null);
+  });
+  app.put('/api/preferences', loginRequired, (req, res) => {
+    const body = req.body;
+    if (
+      !['practice', 'exam'].includes(body.mode) ||
+      !['all', 'single_choice', 'true_false'].includes(body.type) ||
+      !['random', 'grouped', 'original'].includes(body.order)
+    )
+      fail(400, '组题配置无效');
+    const settings = {
+      mode: body.mode,
+      type: body.type,
+      order: body.order,
+      count: numberIn(body.count, 1, 2000, '题量'),
+      duration: numberIn(body.duration, 1, 480, '时长'),
+      deduplicate: body.deduplicate !== false,
+    };
+    db.prepare(
+      'INSERT INTO preferences VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET settings=excluded.settings',
+    ).run(req.user.id, json(settings));
+    res.json(settings);
+  });
+  const usageView = (userId) => {
+    const row = db
+      .prepare('SELECT total_seconds,started_at FROM usage WHERE user_id=?')
+      .get(userId);
+    return { total_seconds: row?.total_seconds || 0, tracking_since: row?.started_at || null };
+  };
+  app.get('/api/usage', loginRequired, (req, res) => res.json(usageView(req.user.id)));
+  app.post('/api/usage/heartbeat', loginRequired, (req, res) => {
+    const active = req.body.active === true;
+    const attemptId = req.body.attemptId || null;
+    if (attemptId) getAttempt(attemptId, req.user);
+    transaction(db, () => recordUsage(req.user.id, active, attemptId));
+    res.json(usageView(req.user.id));
+  });
+  app.get('/api/admin/users/:id/attempts', loginRequired, adminRequired, (req, res) => {
+    const user = db.prepare('SELECT id,username FROM users WHERE id=?').get(req.params.id);
+    if (!user) fail(404, '用户不存在');
+    const page = numberIn(req.query.page || 1, 1, 1000000, '页码');
+    const rows = db
+      .prepare('SELECT * FROM attempts WHERE user_id=? ORDER BY started_at DESC LIMIT 50 OFFSET ?')
+      .all(user.id, (page - 1) * 50)
+      .map(expire);
+    res.json({
+      user,
+      ...usageView(user.id),
+      page,
+      total: db.prepare('SELECT COUNT(*) n FROM attempts WHERE user_id=?').get(user.id).n,
+      items: rows.map(({ snapshot, answers, feedback, ...a }) => ({
+        ...a,
+        count: read(snapshot).length,
+        answered: Object.keys(read(answers)).length,
+      })),
+    });
+  });
+  app.get('/api/admin/users/:userId/attempts/:id', loginRequired, adminRequired, (req, res) => {
+    res.json(attemptView(expire(getAttempt(req.params.id, { id: req.params.userId }))));
+  });
   app.use('/api', (req, res) => res.status(404).json({ error: '接口不存在' }));
   app.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
     const status = err.status || (err instanceof multer.MulterError ? 400 : 500);
     if (status === 500) console.error(err);
-    res
-      .status(status)
-      .json({
-        error:
-          status === 500
-            ? '服务器暂时无法完成请求，请稍后重试'
-            : err.code === 'LIMIT_FILE_SIZE'
-              ? '单个文件不能超过10MB'
-              : err.message,
-      });
+    res.status(status).json({
+      error:
+        status === 500
+          ? '服务器暂时无法完成请求，请稍后重试'
+          : err.code === 'LIMIT_FILE_SIZE'
+            ? '单个文件不能超过10MB'
+            : err.message,
+    });
   });
   return {
     app,

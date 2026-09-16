@@ -143,6 +143,52 @@ try {
     fullPage: true,
     animations: 'disabled',
   });
+  // Configuration persists across reload; score customization is absent.
+  await page.goto(bankUrl);
+  await page.getByRole('button', { name: '开始练习', exact: true }).click();
+  await page.locator('input[name="count"]').waitFor();
+  assert.equal(await page.locator('input[name="count"]').inputValue(), '3');
+  assert.equal(await page.locator('input[name="points"]').count(), 0);
+  await page.locator('input[name="count"]').fill('17');
+  await page.locator('select[name="order"]').selectOption('grouped');
+  await page.locator('dialog').getByRole('button', { name: '关闭', exact: true }).click();
+  await page.reload();
+  await page.getByRole('button', { name: '开始练习', exact: true }).click();
+  await page.locator('input[name="count"]').waitFor();
+  assert.equal(await page.locator('input[name="count"]').inputValue(), '17');
+  assert.equal(await page.locator('select[name="order"]').inputValue(), 'grouped');
+  await page.screenshot({ path: 'test-results/settings-mobile.png', fullPage: true });
+  await page.locator('dialog').getByRole('button', { name: '关闭', exact: true }).click();
+  await page.getByLabel('整卷题目顺序').selectOption('grouped');
+  await page.getByRole('button', { name: '开始整卷刷题', exact: true }).click();
+  await page.locator('.answer-options').waitFor();
+  const groupedId = page.url().split('/').pop();
+  const snapshot = JSON.parse(
+    ctx.db.prepare('SELECT snapshot FROM attempts WHERE id=?').get(groupedId).snapshot,
+  );
+  assert.ok(snapshot.slice(0, 160).every((q) => q.type === 'single_choice'));
+  assert.ok(snapshot.slice(160).every((q) => q.type === 'true_false'));
+  // Personal and admin history are visible, including read-only answer detail.
+  await page.goto(base + '/#/history');
+  await page.getByRole('heading', { name: /累计使用时长/ }).waitFor();
+  await page.getByRole('columnheader', { name: '有效刷题时长' }).waitFor();
+  await page.screenshot({ path: 'test-results/history-mobile.png', fullPage: true });
+  await page.setViewportSize({ width: 1440, height: 1040 });
+  await page.goto(base + '/#/admin');
+  await page.getByRole('button', { name: '用户列表', exact: true }).click();
+  await page.getByRole('button', { name: '刷题记录', exact: true }).click();
+  await page.getByRole('button', { name: '查看作答', exact: true }).first().click();
+  await page.getByRole('heading', { name: '作答详情', exact: true }).waitFor();
+  await page.screenshot({ path: 'test-results/admin-records-desktop.png', fullPage: true });
+  await page.locator('dialog').getByRole('button', { name: '关闭', exact: true }).click();
+  await page.getByRole('button', { name: '题库管理', exact: true }).click();
+  await page.getByRole('button', { name: '删除题库', exact: true }).click();
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await page.getByRole('button', { name: '删除题库', exact: true }).click();
+  await page.getByRole('button', { name: '确认删除', exact: true }).click();
+  await page.getByText('暂无记录', { exact: true }).waitFor();
+  await page.goto(base + '/#/attempt/' + groupedId);
+  await page.locator('.answer-options').waitFor();
   assert.deepEqual(errors, [], '浏览器不应有运行时或控制台错误');
   console.log(
     '浏览器验收通过：注册登录、真实Word上传、三处校对、私有入库、申请公开、管理员审核、考试保存恢复、收藏、交卷、错题掌握、单题练习、组合配置；桌面1440px与手机390px无横向溢出。',

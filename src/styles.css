@@ -2652,3 +2652,10 @@ td small {
     visibility: visible;
   }
 }
+
+.modal.records-modal {
+  width: min(1100px, calc(100% - 30px));
+}
+.records-modal .form-stack {
+  margin-top: 24px;
+}

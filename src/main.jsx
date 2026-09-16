@@ -126,14 +126,16 @@ function ErrorBox({ message }) {
 function Tag({ children, color = '' }) {
   return <span className={`tag ${color}`}>{children}</span>;
 }
-function Modal({ title, children, onClose }) {
+function Modal({ title, children, onClose, className = '' }) {
   const dialog = useRef();
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
     dialog.current.showModal();
     const el = dialog.current;
     const cancel = (e) => {
       e.preventDefault();
-      onClose();
+      closeRef.current();
     };
     el.addEventListener('cancel', cancel);
     return () => el.removeEventListener('cancel', cancel);
@@ -141,7 +143,7 @@ function Modal({ title, children, onClose }) {
   return (
     <dialog
       ref={dialog}
-      className="modal"
+      className={`modal ${className}`}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -238,6 +240,227 @@ const navItems = [
   { path: '/wrong', label: '错题本', icon: CircleX },
   { path: '/favorites', label: '收藏夹', icon: Star },
 ];
+const durationText = (seconds) =>
+  seconds == null
+    ? '未采集'
+    : `${Math.floor(seconds / 3600)}小时${Math.floor((seconds % 3600) / 60)}分${Math.floor(seconds % 60)}秒`;
+const orderOptions = (
+  <>
+    <option value="random">混合乱序（默认）</option>
+    <option value="grouped">按题型分别乱序（先单选后判断）</option>
+    <option value="original">原题顺序</option>
+  </>
+);
+function UsageTracker({ user }) {
+  useEffect(() => {
+    if (!user) return;
+    let lastInteraction = Date.now(),
+      lastState = false,
+      pending = false;
+    const beat = async (forceInactive = false) => {
+      if (pending && !forceInactive) return;
+      const active =
+        !forceInactive &&
+        document.visibilityState === 'visible' &&
+        Date.now() - lastInteraction < 120000;
+      pending = true;
+      lastState = active;
+      try {
+        await api('/usage/heartbeat', {
+          method: 'POST',
+          keepalive: true,
+          body: {
+            active,
+            attemptId: location.hash.match(/^#\/attempt\/([^/]+)$/)?.[1] || null,
+          },
+        });
+      } catch {
+        /* A lost connection is not counted as continuous usage. */
+      } finally {
+        pending = false;
+      }
+    };
+    const interact = () => {
+      lastInteraction = Date.now();
+      if (!lastState) void beat();
+    };
+    const visibility = () => {
+      if (document.visibilityState === 'visible') lastInteraction = Date.now();
+      void beat();
+    };
+    const leave = () => void beat(true);
+    const routeChange = () => void beat();
+    const events = ['pointerdown', 'keydown', 'scroll', 'touchstart'];
+    events.forEach((event) => window.addEventListener(event, interact, { passive: true }));
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('pagehide', leave);
+    window.addEventListener('hashchange', routeChange);
+    const timer = setInterval(() => void beat(), 15000);
+    void beat();
+    return () => {
+      clearInterval(timer);
+      events.forEach((event) => window.removeEventListener(event, interact));
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('pagehide', leave);
+      window.removeEventListener('hashchange', routeChange);
+    };
+  }, [user?.id]);
+  return null;
+}
+function DeleteBank({ bank, onDeleted, notify }) {
+  const [confirm, setConfirm] = useState(false),
+    [busy, setBusy] = useState(false);
+  const remove = async () => {
+    setBusy(true);
+    try {
+      await api(`/banks/${bank.id}`, { method: 'DELETE' });
+      setConfirm(false);
+      onDeleted();
+      notify('题库已删除，已有学习记录保留');
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <button className="text-button danger-text" onClick={() => setConfirm(true)}>
+        删除题库
+      </button>
+      {confirm && (
+        <Modal title="删除题库" onClose={() => !busy && setConfirm(false)}>
+          <p>确定删除「{bank.title}」？删除后不能再从题库中开始新的练习。</p>
+          <p className="muted">
+            已有成绩、正在进行的练习、错题和收藏仍然保留。此操作没有自助恢复入口。
+          </p>
+          <div className="button-row">
+            <button className="button" disabled={busy} onClick={() => setConfirm(false)}>
+              取消
+            </button>
+            <button className="button primary" disabled={busy} onClick={remove}>
+              {busy ? '正在删除…' : '确认删除'}
+            </button>
+          </div>
+        </Modal>
+      )}
+    </>
+  );
+}
+function AdminUserRecords({ userId, onClose }) {
+  const [page, setPage] = useState(1),
+    [selected, setSelected] = useState(null);
+  const records = useData(`/admin/users/${userId}/attempts?page=${page}`);
+  const detail = useData(selected ? `/admin/users/${userId}/attempts/${selected}` : null);
+  return (
+    <Modal
+      title={`${records.data?.user.username || '用户'}的刷题记录`}
+      onClose={onClose}
+      className="records-modal"
+    >
+      {records.error ? (
+        <ErrorBox message={records.error} />
+      ) : records.loading ? (
+        <Spinner />
+      ) : (
+        <>
+          <p>
+            累计使用时长：<strong>{durationText(records.data.total_seconds)}</strong> · 共{' '}
+            {records.data.total} 次练习
+          </p>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  {['题库', '状态 / 得分', '已答 / 题量', '有效刷题时长', '开始时间', '详情'].map(
+                    (t) => (
+                      <th key={t}>{t}</th>
+                    ),
+                  )}
+                </tr>
+              </thead>
+              <tbody>
+                {records.data.items.map((a) => (
+                  <tr key={a.id}>
+                    <td>
+                      {a.title}
+                      <small>{a.mode === 'exam' ? '模拟考试' : '练习'}</small>
+                    </td>
+                    <td>{a.status === 'submitted' ? `${a.score} / ${a.total}` : '进行中'}</td>
+                    <td>
+                      {a.answered} / {a.count}
+                    </td>
+                    <td>{durationText(a.active_seconds)}</td>
+                    <td>{date(a.started_at)}</td>
+                    <td>
+                      <button className="text-button" onClick={() => setSelected(a.id)}>
+                        查看作答
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {!records.data.total && <p className="muted">暂无刷题记录</p>}
+          <div className="button-row">
+            <button
+              className="button small"
+              disabled={page === 1}
+              onClick={() => setPage(page - 1)}
+            >
+              上一页
+            </button>
+            <span>第 {page} 页</span>
+            <button
+              className="button small"
+              disabled={page * 50 >= records.data.total}
+              onClick={() => setPage(page + 1)}
+            >
+              下一页
+            </button>
+          </div>
+        </>
+      )}
+      {selected && (
+        <section className="form-stack">
+          <h3>作答详情</h3>
+          {detail.error ? (
+            <ErrorBox message={detail.error} />
+          ) : !detail.data || detail.loading ? (
+            <Spinner />
+          ) : (
+            <>
+              <p className="muted">只读查看。进行中的练习不展示标准答案。</p>
+              {detail.data.questions.map((q, i) => (
+                <div key={q.key}>
+                  <strong>
+                    {i + 1}. {q.stem}
+                  </strong>
+                  {Object.entries(q.options).map(([key, value]) => (
+                    <p className="tiny" key={key}>
+                      {key}、{value}
+                    </p>
+                  ))}
+                  <p>
+                    用户作答：{detail.data.answers[q.key] || '未答'}
+                    {detail.data.status === 'submitted' && (
+                      <>
+                        {' '}
+                        · 标准答案：{q.answer} ·{' '}
+                        {detail.data.answers[q.key] === q.answer ? '正确' : '错误 / 未答'}
+                      </>
+                    )}
+                  </p>
+                </div>
+              ))}
+            </>
+          )}
+        </section>
+      )}
+    </Modal>
+  );
+}
 function App() {
   const [route, setRoute] = useState(location.hash.slice(1) || '/');
   const [user, setUser] = useState(null),
@@ -329,6 +552,7 @@ function App() {
     );
   return (
     <>
+      <UsageTracker user={user} />
       <div className={`app-shell ${menu ? 'menu-open' : ''}`}>
         <aside className="sidebar">
           <a className="brand" href="#/">
@@ -915,28 +1139,61 @@ function Banks({ mine, user, requireUser, notify }) {
 function Compose({ banks, onClose }) {
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
-    [mode, setMode] = useState('practice'),
-    [rule, setRule] = useState('original');
+    [loaded, setLoaded] = useState(false);
+  const [config, setConfig] = useState({
+    mode: 'practice',
+    count: 20,
+    duration: 120,
+    type: 'all',
+    order: 'random',
+    deduplicate: true,
+  });
   const cross = new Set(banks.map((b) => b.level)).size > 1;
+  const update = (key, value) => setConfig((c) => ({ ...c, [key]: value }));
+  useEffect(() => {
+    let active = true;
+    api('/preferences')
+      .then((saved) => {
+        if (active) {
+          if (saved) setConfig(saved);
+          setLoaded(true);
+        }
+      })
+      .catch((e) => active && setError(e.message));
+    return () => {
+      active = false;
+    };
+  }, []);
+  async function close() {
+    if (busy) return;
+    if (
+      loaded &&
+      config.count >= 1 &&
+      config.count <= 2000 &&
+      config.duration >= 1 &&
+      config.duration <= 480
+    ) {
+      setBusy(true);
+      try {
+        await api('/preferences', { method: 'PUT', body: config });
+      } catch (e) {
+        setError(e.message);
+        setBusy(false);
+        return;
+      }
+    }
+    onClose();
+  }
   async function start(e) {
     e.preventDefault();
     setBusy(true);
     setError('');
-    const form = Object.fromEntries(new FormData(e.currentTarget));
+    const allowCrossLevel = new FormData(e.currentTarget).get('allowCrossLevel') === 'on';
     try {
+      await api('/preferences', { method: 'PUT', body: config });
       const result = await api('/attempts', {
         method: 'POST',
-        body: {
-          bankIds: banks.map((b) => b.id),
-          mode,
-          count: Number(form.count),
-          duration: Number(form.duration || 120),
-          type: form.type,
-          pointsRule: rule,
-          points: form.points,
-          deduplicate: form.deduplicate === 'on',
-          allowCrossLevel: form.allowCrossLevel === 'on',
-        },
+        body: { ...config, bankIds: banks.map((b) => b.id), allowCrossLevel },
       });
       onClose();
       go(`/attempt/${result.id}`);
@@ -947,115 +1204,123 @@ function Compose({ banks, onClose }) {
     }
   }
   return (
-    <Modal title="配置本次练习" onClose={onClose}>
+    <Modal title="配置本次练习" onClose={close}>
       <p className="muted">
         已选 {banks.length} 个题库，共 {banks.reduce((s, b) => s + b.questionCount, 0)}{' '}
         道题。去重后不足设定题量时，使用全部可用题目。
       </p>
-      <form onSubmit={start} className="form-stack">
-        <div className="mode-selector">
-          <button
-            type="button"
-            className={mode === 'practice' ? 'chosen' : ''}
-            onClick={() => setMode('practice')}
-          >
-            <BookOpen size={20} />
-            <strong>练习模式</strong>
-            <small>提交单题后查看答案</small>
-          </button>
-          <button
-            type="button"
-            className={mode === 'exam' ? 'chosen' : ''}
-            onClick={() => setMode('exam')}
-          >
-            <Clock size={20} />
-            <strong>模拟考试</strong>
-            <small>限时作答，交卷后评分</small>
-          </button>
-        </div>
-        <div className="form-grid">
-          <label>
-            题目数量
-            <input
-              type="number"
-              name="count"
-              min="1"
-              max="2000"
-              defaultValue={Math.min(
-                20,
-                banks.reduce((s, b) => s + b.questionCount, 0),
-              )}
-              required
-            />
-          </label>
-          <label>
-            题型
-            <select name="type">
-              <option value="all">全部题型</option>
-              <option value="single_choice">单选题</option>
-              <option value="true_false">判断题</option>
-            </select>
-          </label>
-          <label>
-            分值规则
-            <select value={rule} onChange={(e) => setRule(e.target.value)}>
-              <option value="original">保留原题分值</option>
-              <option value="uniform">每题统一分值</option>
-            </select>
-          </label>
-          {rule === 'uniform' && (
+      {error && <ErrorBox message={error} />}
+      {!loaded ? (
+        <Spinner text="正在读取上次配置…" />
+      ) : (
+        <form onSubmit={start} className="form-stack">
+          <div className="mode-selector">
+            {[
+              ['practice', '练习模式', '提交单题后查看答案'],
+              ['exam', '模拟考试', '限时作答，交卷后评分'],
+            ].map(([value, label, hint]) => (
+              <button
+                key={value}
+                type="button"
+                className={config.mode === value ? 'chosen' : ''}
+                onClick={() => update('mode', value)}
+              >
+                <strong>{label}</strong>
+                <small>{hint}</small>
+              </button>
+            ))}
+          </div>
+          <div className="form-grid">
             <label>
-              每题分值
+              题目数量
               <input
-                name="points"
                 type="number"
-                step="0.01"
-                min="0.01"
-                max="100"
-                defaultValue="1"
+                name="count"
+                min="1"
+                max="2000"
                 required
+                value={config.count}
+                onChange={(e) => update('count', Number(e.target.value))}
               />
             </label>
-          )}
-          {mode === 'exam' && (
             <label>
-              考试时长（分钟）
-              <input type="number" name="duration" min="1" max="480" defaultValue="120" required />
+              题型
+              <select
+                name="type"
+                value={config.type}
+                onChange={(e) => update('type', e.target.value)}
+              >
+                <option value="all">全部题型</option>
+                <option value="single_choice">单选题</option>
+                <option value="true_false">判断题</option>
+              </select>
+            </label>
+            <label>
+              题目顺序
+              <select
+                name="order"
+                value={config.order}
+                onChange={(e) => update('order', e.target.value)}
+              >
+                {orderOptions}
+              </select>
+            </label>
+            {config.mode === 'exam' && (
+              <label>
+                考试时长（分钟）
+                <input
+                  type="number"
+                  name="duration"
+                  min="1"
+                  max="480"
+                  required
+                  value={config.duration}
+                  onChange={(e) => update('duration', Number(e.target.value))}
+                />
+              </label>
+            )}
+          </div>
+          <p className="muted tiny">
+            保留原题分值。开始练习或关闭窗口时保存配置，下次登录也会沿用；题库范围以本次选择为准。
+          </p>
+          <label className="check-label">
+            <input
+              type="checkbox"
+              name="deduplicate"
+              checked={config.deduplicate}
+              onChange={(e) => update('deduplicate', e.target.checked)}
+            />
+            去除题干、选项及答案完全相同的重复题
+          </label>
+          {cross && (
+            <label className="check-label notice">
+              <input type="checkbox" name="allowCrossLevel" required />
+              我确认跨等级组合练习
             </label>
           )}
-        </div>
-        <label className="check-label">
-          <input type="checkbox" name="deduplicate" defaultChecked />
-          去除题干、选项及答案完全相同的重复题
-        </label>
-        {cross && (
-          <label className="check-label notice">
-            <input type="checkbox" name="allowCrossLevel" required />
-            我确认跨等级组合练习
-          </label>
-        )}
-        {error && <ErrorBox message={error} />}
-        <button className="button primary full" disabled={busy}>
-          {busy ? '正在组题…' : '开始练习'}
-          <ArrowRight size={17} />
-        </button>
-      </form>
+          <button className="button primary full" disabled={busy}>
+            {busy ? '正在保存并组题…' : '开始练习'}
+            <ArrowRight size={17} />
+          </button>
+        </form>
+      )}
     </Modal>
   );
 }
 function BankDetail({ id, user, requireUser, notify }) {
   const { data: bank, loading, error, reload } = useData(`/banks/${id}`),
     [compose, setCompose] = useState(false),
+    [order, setOrder] = useState('random'),
     [busy, setBusy] = useState(false);
   if (loading) return <Spinner />;
   if (error) return <ErrorBox message={error} />;
   const owner = user && (user.id === bank.owner_id || user.role === 'admin');
-  async function original() {
+  async function original(mode = 'exam') {
     setBusy(true);
     try {
       const r = await api('/attempts', {
         method: 'POST',
-        body: { bankIds: [id], original: true, mode: 'exam' },
+        body: { bankIds: [id], original: true, mode, order },
       });
       go(`/attempt/${r.id}`);
     } catch (e) {
@@ -1119,13 +1384,41 @@ function BankDetail({ id, user, requireUser, notify }) {
       <div className="two-columns">
         <section className="panel padded">
           <h2>选择你的练习方式</h2>
+          <div className="form-stack">
+            <label>
+              整卷题目顺序
+              <select
+                aria-label="整卷题目顺序"
+                value={order}
+                onChange={(e) => setOrder(e.target.value)}
+              >
+                {orderOptions}
+              </select>
+            </label>
+          </div>
+          <div className="practice-option">
+            <span className="tool-icon green">
+              <BookOpen size={24} />
+            </span>
+            <div>
+              <h3>整卷刷题</h3>
+              <p>完整练习全部题目，默认乱序，提交单题后查看答案。</p>
+            </div>
+            <button
+              className="button primary"
+              disabled={bank.status !== 'ready' || busy}
+              onClick={() => requireUser(() => original('practice'))}
+            >
+              开始整卷刷题
+            </button>
+          </div>
           <div className="practice-option">
             <span className="tool-icon green">
               <ListChecks size={24} />
             </span>
             <div>
               <h3>自由组题</h3>
-              <p>自选题量、题型与分值，按自己的节奏查漏补缺。</p>
+              <p>自选题量、题型和顺序，保留原题分值。</p>
             </div>
             <button
               className="button primary"
@@ -1150,7 +1443,7 @@ function BankDetail({ id, user, requireUser, notify }) {
             <button
               className="button"
               disabled={bank.status !== 'ready' || busy}
-              onClick={() => requireUser(original)}
+              onClick={() => requireUser(() => original('exam'))}
             >
               进入考试
             </button>
@@ -1179,6 +1472,7 @@ function BankDetail({ id, user, requireUser, notify }) {
                 <FileText size={16} />
                 校对 / 编辑题库
               </button>
+              <DeleteBank bank={bank} notify={notify} onDeleted={() => go('/mine')} />
               {bank.status === 'ready' &&
                 bank.visibility !== 'public' &&
                 bank.review !== 'pending' && (
@@ -2114,6 +2408,11 @@ function Attempt({ id, notify }) {
   );
 }
 function HistoryPage() {
+  const usage = useData('/usage');
+  useEffect(() => {
+    const timer = setInterval(usage.reload, 15000);
+    return () => clearInterval(timer);
+  }, []);
   const { data, loading, error } = useData('/attempts'),
     [filter, setFilter] = useState('all');
   const items = (data || []).filter((a) => filter === 'all' || a.status === filter);
@@ -2124,6 +2423,13 @@ function HistoryPage() {
         title="练习记录"
         subtitle="回看每一次努力，也随时接续未完成的练习。"
       />
+      <section className="panel padded">
+        <h2>累计使用时长：{durationText(usage.data?.total_seconds || 0)}</h2>
+        <p className="muted tiny">
+          仅统计登录后前台使用时间，切到后台或2分钟无操作时暂停；网络中断不补计。升级前未采集的时长不追溯。
+        </p>
+        {usage.error && <ErrorBox message={usage.error} />}
+      </section>
       <div className="tabs">
         <button className={filter === 'all' ? 'active' : ''} onClick={() => setFilter('all')}>
           全部记录
@@ -2166,6 +2472,7 @@ function HistoryPage() {
                 <th>题量</th>
                 <th>得分 / 满分</th>
                 <th>正确率</th>
+                <th>有效刷题时长</th>
                 <th>开始时间</th>
                 <th>操作</th>
               </tr>
@@ -2191,6 +2498,7 @@ function HistoryPage() {
                   <td>
                     {a.status === 'submitted' ? `${Math.round((a.correct / a.count) * 100)}%` : '—'}
                   </td>
+                  <td>{durationText(a.active_seconds)}</td>
                   <td>{date(a.started_at)}</td>
                   <td>
                     <button className="text-button" onClick={() => go(`/attempt/${a.id}`)}>
@@ -2378,6 +2686,7 @@ function ReviewPage({ kind, notify }) {
 function Admin({ user, notify }) {
   const { data, error, loading, reload } = useData(user?.role === 'admin' ? '/admin' : null),
     [tab, setTab] = useState('banks'),
+    [recordsUser, setRecordsUser] = useState(null),
     [review, setReview] = useState(null),
     [busy, setBusy] = useState(false);
   if (user?.role !== 'admin') return <ErrorBox message="此页面仅限管理员访问" />;
@@ -2419,7 +2728,7 @@ function Admin({ user, notify }) {
       <PageTitle
         eyebrow="ADMINISTRATION"
         title="管理后台"
-        subtitle="管理公共分类、审核公开题库，查看导入任务与操作记录。"
+        subtitle="管理公共分类、审核公开题库，查看用户使用时长、刷题记录及导入任务。"
       />
       <div className="tabs">
         {[
@@ -2474,7 +2783,7 @@ function Admin({ user, notify }) {
                 {(tab === 'banks'
                   ? ['题库名称', '上传者', '状态', '操作']
                   : tab === 'users'
-                    ? ['用户名', '角色', '注册时间']
+                    ? ['用户名', '角色', '累计使用时长', '练习次数', '注册时间', '操作']
                     : tab === 'jobs'
                       ? ['用户', '状态', '答案数 / 错误信息', '时间']
                       : ['操作人', '操作', '对象', '时间']
@@ -2502,6 +2811,7 @@ function Admin({ user, notify }) {
                       </td>
                       <td>
                         <div className="button-row">
+                          <DeleteBank bank={row} notify={notify} onDeleted={reload} />
                           <button className="text-button" onClick={() => go(`/edit/${row.id}`)}>
                             查看校对
                           </button>
@@ -2536,7 +2846,14 @@ function Admin({ user, notify }) {
                     <>
                       <td>{row.username}</td>
                       <td>{row.role === 'admin' ? '管理员' : '普通用户'}</td>
+                      <td>{durationText(row.tracking_since ? row.total_seconds : null)}</td>
+                      <td>{row.attempt_count}</td>
                       <td>{date(row.created_at)}</td>
+                      <td>
+                        <button className="text-button" onClick={() => setRecordsUser(row.id)}>
+                          刷题记录
+                        </button>
+                      </td>
                     </>
                   ) : tab === 'jobs' ? (
                     <>
@@ -2568,6 +2885,15 @@ function Admin({ user, notify }) {
           </table>
           {!data?.[tab].length && <div className="small-empty">暂无记录</div>}
         </div>
+      )}
+      {recordsUser && (
+        <AdminUserRecords
+          userId={recordsUser}
+          onClose={() => {
+            setRecordsUser(null);
+            reload();
+          }}
+        />
       )}
       {review && (
         <Modal
